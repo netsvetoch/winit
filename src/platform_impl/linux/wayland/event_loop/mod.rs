@@ -1,7 +1,7 @@
 //! The event-loop routines.
 
 use std::cell::{Cell, RefCell};
-use std::io::Result as IOResult;
+use std::io::{ErrorKind, Result as IOResult};
 use std::marker::PhantomData;
 use std::mem;
 use std::os::fd::OwnedFd;
@@ -17,6 +17,7 @@ use rustix::event::{PollFd, PollFlags};
 use rustix::pipe::{self, PipeFlags};
 use sctk::reexports::calloop::Error as CalloopError;
 use sctk::reexports::calloop_wayland_source::WaylandSource;
+use sctk::reexports::client::backend::WaylandError as BackendError;
 use sctk::reexports::client::{globals, Connection, QueueHandle};
 use tracing::warn;
 
@@ -775,7 +776,11 @@ impl PumpEventNotifier {
                     drop(wait);
 
                     while let Some(read_guard) = connection.prepare_read() {
-                        let _ = connection.flush();
+                        // Once the connection is lost `poll` returns right away and every read
+                        // fails, so stop monitoring and let the main loop handle the error.
+                        if connection.flush().is_err_and(is_fatal) {
+                            break;
+                        }
                         let poll_fd = PollFd::from_borrowed_fd(connection.as_fd(), PollFlags::IN);
                         let pipe_poll_fd = PollFd::from_borrowed_fd(read.as_fd(), PollFlags::IN);
                         // Read from the `fd` before going back to poll.
@@ -784,7 +789,9 @@ impl PumpEventNotifier {
                         }
                         let _ = rustix::event::poll(&mut [poll_fd, pipe_poll_fd], -1);
                         // Non-blocking read the connection.
-                        let _ = read_guard.read_without_dispatch();
+                        if read_guard.read_without_dispatch().is_err_and(is_fatal) {
+                            break;
+                        }
                     }
 
                     awakener.ping();
@@ -807,4 +814,88 @@ enum PumpEventNotifierAction {
     Pause,
     /// Shutdown the thread.
     Shutdown,
+}
+
+/// Whether the connection is lost after the `error`.
+fn is_fatal(error: BackendError) -> bool {
+    !matches!(error, BackendError::Io(err) if err.kind() == ErrorKind::WouldBlock)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    use sctk::reexports::client::delegate_noop;
+    use sctk::reexports::client::protocol::wl_callback::WlCallback;
+
+    use super::*;
+
+    struct State;
+    delegate_noop!(State: ignore WlCallback);
+
+    /// Connect to a fake compositor, `None` when libwayland is not available.
+    fn connect() -> Option<(Connection, UnixStream)> {
+        let (client, server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).ok()?;
+        Some((connection, server))
+    }
+
+    /// Start monitoring the `connection`. The `bool` is set once the main loop is woken up.
+    fn monitor(connection: &Connection) -> (PumpEventNotifier, calloop::EventLoop<'static, bool>) {
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let (ping, ping_source) = calloop::ping::make_ping().unwrap();
+        event_loop.handle().insert_source(ping_source, |_, _, woken_up| *woken_up = true).unwrap();
+
+        let notifier = PumpEventNotifier::spawn(connection.clone(), ping);
+        *notifier.control.0.lock().unwrap() = PumpEventNotifierAction::Monitor;
+        notifier.control.1.notify_one();
+
+        (notifier, event_loop)
+    }
+
+    #[test]
+    fn pump_event_notifier_wakes_up_on_lost_connection() {
+        // The loss is noticed when reading, or already when flushing the pending requests.
+        for pending_request in [false, true] {
+            let Some((connection, server)) = connect() else { return };
+            if pending_request {
+                let queue = connection.new_event_queue::<State>();
+                connection.display().sync(&queue.handle(), ());
+            }
+            drop(server);
+
+            let (_notifier, mut event_loop) = monitor(&connection);
+            let mut woken_up = false;
+            event_loop.dispatch(Duration::from_secs(5), &mut woken_up).unwrap();
+            assert!(woken_up, "pending request: {pending_request}");
+        }
+    }
+
+    #[test]
+    fn pump_event_notifier_keeps_monitoring_when_flush_would_block() {
+        let Some((connection, mut server)) = connect() else { return };
+
+        // The compositor doesn't read, so its socket eventually fills up.
+        let queue = connection.new_event_queue::<State>();
+        let error = loop {
+            connection.display().sync(&queue.handle(), ());
+            if let Err(error) = connection.flush() {
+                break error;
+            }
+        };
+        assert!(!is_fatal(error));
+
+        let (_notifier, mut event_loop) = monitor(&connection);
+        let mut woken_up = false;
+        event_loop.dispatch(Duration::from_millis(200), &mut woken_up).unwrap();
+        assert!(!woken_up);
+
+        // Send `wl_callback.done` for the first `sync`, which is the object 2.
+        for word in [2u32, 12 << 16, 0] {
+            server.write_all(&word.to_ne_bytes()).unwrap();
+        }
+        event_loop.dispatch(Duration::from_secs(5), &mut woken_up).unwrap();
+        assert!(woken_up);
+    }
 }

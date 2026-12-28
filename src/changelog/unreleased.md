@@ -39,3 +39,7 @@ The migration guide could reference other migration examples in the current
 changelog entry.
 
 ## Unreleased
+
+### Fixed
+
+- On Wayland, fix `pump_events` using a full CPU core and flooding stderr after the connection to the compositor is lost, until the next `pump_events` call.
