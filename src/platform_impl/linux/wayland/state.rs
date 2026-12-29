@@ -195,6 +195,15 @@ impl WinitState {
         })
     }
 
+    /// Move the events pushed directly from the windows to the regular sink.
+    ///
+    /// Must be called before anything else is pushed to the regular sink, like when dispatching the
+    /// Wayland queue, so that events end up in the order they happened, no matter which sink they
+    /// were pushed to.
+    pub fn queue_window_events(&mut self) {
+        self.events_sink.append(&mut self.window_events_sink.lock().unwrap());
+    }
+
     pub fn scale_factor_changed(
         &mut self,
         surface: &WlSurface,

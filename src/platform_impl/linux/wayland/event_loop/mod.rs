@@ -107,6 +107,7 @@ impl<T: 'static> EventLoop<T> {
         let wayland_source = WaylandSource::new(connection.clone(), event_queue);
         let wayland_dispatcher =
             calloop::Dispatcher::new(wayland_source, |_, queue, winit_state: &mut WinitState| {
+                winit_state.queue_window_events();
                 let result = queue.dispatch_pending(winit_state);
                 if result.is_ok()
                     && (!winit_state.events_sink.is_empty()
@@ -449,17 +450,19 @@ impl<T: 'static> EventLoop<T> {
             }
         }
 
-        // Push the events directly from the window.
+        // Handle non-synthetic events, and the window events which precede them.
         self.with_state(|state| {
-            buffer_sink.append(&mut state.window_events_sink.lock().unwrap());
+            buffer_sink.append(&mut state.events_sink);
         });
         for event in buffer_sink.drain() {
             let event = event.map_nonuser_event().unwrap();
             callback(event, &self.window_target);
         }
 
-        // Handle non-synthetic events.
+        // Push the events directly from the window. The callbacks above could've done a roundtrip,
+        // which leaves older events in the regular sink, so go through it to keep the order.
         self.with_state(|state| {
+            state.queue_window_events();
             buffer_sink.append(&mut state.events_sink);
         });
         for event in buffer_sink.drain() {
@@ -598,6 +601,7 @@ impl<T: 'static> EventLoop<T> {
 
         let mut wayland_source = self.wayland_dispatcher.as_source_mut();
         let event_queue = wayland_source.queue();
+        state.queue_window_events();
         event_queue.roundtrip(state).map_err(|error| {
             os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
         })

@@ -186,6 +186,9 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                             None => return TimeoutAction::Drop,
                         };
 
+                        // The window events so far precede this repeat.
+                        state.events_sink.append(&mut state.window_events_sink.lock().unwrap());
+
                         key_input(
                             keyboard_state,
                             &mut state.events_sink,

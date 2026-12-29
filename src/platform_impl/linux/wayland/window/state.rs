@@ -1023,12 +1023,10 @@ impl WindowState {
         for text_input in &self.text_inputs {
             applied = true;
             if allowed {
-                text_input.enable();
-                text_input.set_content_type_by_purpose(self.ime_purpose);
+                text_input.enable_and_commit(self.ime_purpose);
             } else {
-                text_input.disable();
+                text_input.disable_and_commit();
             }
-            text_input.commit();
         }
 
         applied
@@ -1043,7 +1041,7 @@ impl WindowState {
         let (width, height) = (size.width as i32, size.height as i32);
         for text_input in self.text_inputs.iter() {
             text_input.set_cursor_rectangle(x, y, width, height);
-            text_input.commit();
+            text_input.commit_update();
         }
     }
 
@@ -1053,7 +1051,7 @@ impl WindowState {
 
         for text_input in &self.text_inputs {
             text_input.set_content_type_by_purpose(purpose);
-            text_input.commit();
+            text_input.commit_update();
         }
     }
 

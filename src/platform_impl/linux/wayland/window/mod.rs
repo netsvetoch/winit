@@ -201,6 +201,7 @@ impl Window {
         let event_queue = wayland_source.queue();
 
         // Do a roundtrip.
+        state.queue_window_events();
         event_queue.roundtrip(&mut state).map_err(|error| {
             os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
         })?;
